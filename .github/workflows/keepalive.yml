@@ -1,0 +1,136 @@
+name: CDK 挖矿任务（关联组取号）
+
+on:
+  workflow_dispatch:
+    inputs:
+      GROUP_CODE:
+        description: '关联组代码 / 项目代码（默认 minecraft-winter-2026）'
+        required: true
+        type: string
+        default: 'minecraft-winter-2026'
+      THREAD:
+        description: '每个 Job 内的线程数（默认 100）'
+        required: true
+        type: string
+        default: '100'
+      JOB_COUNT:
+        description: '并行 Job 数量（默认 256，矩阵上限 256，max-parallel 10）'
+        required: true
+        type: string
+        default: '256'
+      PREFER_NOSTOCK:
+        description: '暂无库存重跑（开启后缺货账号先试领码，没补货整挂一轮再试）'
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      group-code: ${{ steps.config.outputs.group-code }}
+      thread-count: ${{ steps.config.outputs.thread-count }}
+      job-count: ${{ steps.config.outputs.job-count }}
+      job-indices: ${{ steps.config.outputs.job-indices }}
+      prefer-nostock: ${{ steps.config.outputs.prefer-nostock }}
+    steps:
+      - name: 解析参数
+        id: config
+        run: |
+          GC="${{ github.event.inputs.GROUP_CODE }}"
+          TH="${{ github.event.inputs.THREAD }}"
+          JC="${{ github.event.inputs.JOB_COUNT }}"
+          PN="${{ github.event.inputs.PREFER_NOSTOCK }}"
+
+          echo "收到输入: GROUP_CODE='${GC}' THREAD=${TH} JOB_COUNT=${JC} PREFER_NOSTOCK=${PN}"
+
+          GC=$(printf '%s' "$GC" | tr '[:upper:]' '[:lower:]' | xargs)
+          if ! [[ "$GC" =~ ^[a-z0-9][a-z0-9_-]{0,127}$ ]]; then
+            echo "错误: GROUP_CODE 不合法 ($GC)"
+            echo "      只能包含字母、数字、'-'、'_'，以字母或数字开头。"
+            exit 1
+          fi
+          if ! [[ "$TH" =~ ^[0-9]+$ ]] || [ "$TH" -lt 1 ]; then
+            echo "错误: THREAD 不合法 ($TH)（应为正整数，默认 100）"
+            exit 1
+          fi
+          if ! [[ "$JC" =~ ^[0-9]+$ ]] || [ "$JC" -lt 1 ] || [ "$JC" -gt 256 ]; then
+            echo "错误: JOB_COUNT 不合法 ($JC)（应为 1..256，默认 256）"
+            exit 1
+          fi
+
+          echo "group-code=${GC}" >> $GITHUB_OUTPUT
+          echo "thread-count=${TH}" >> $GITHUB_OUTPUT
+          echo "job-count=${JC}" >> $GITHUB_OUTPUT
+          echo "prefer-nostock=${PN}" >> $GITHUB_OUTPUT
+
+          INDICES=$(python3 -c "import json; print(json.dumps(list(range(int('$JC')))))")
+          echo "job-indices=${INDICES}" >> $GITHUB_OUTPUT
+
+  worker:
+    needs: prepare
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        idx: ${{ fromJson(needs.prepare.outputs.job-indices) }}
+      fail-fast: false
+      max-parallel: 10
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 准备执行目录
+        env:
+          REPO_PAT: ${{ secrets.PRIVATE_REPO_PAT }}
+        run: |
+          if [ -f main.py ]; then
+            echo "当前仓库包含 main.py，直接使用 checkout"
+            echo "RUNNER_DIR=." >> $GITHUB_ENV
+          else
+            git clone --quiet --depth 1 \
+              "https://x-access-token:${REPO_PAT}@github.com/Everlastingness/TW_DROPPER_RELEASE_V1.git" \
+              _runner
+            echo "RUNNER_DIR=_runner" >> $GITHUB_ENV
+          fi
+
+      - name: 安装 Python 依赖
+        run: |
+          pip install --upgrade pip
+          pip install httpx
+
+      - name: 执行 CDK 挖矿（Job #${{ matrix.idx }}）
+        env:
+          PYTHONUNBUFFERED: "1"
+          GROUP_CODE: ${{ needs.prepare.outputs.group-code }}
+          THREAD: ${{ needs.prepare.outputs.thread-count }}
+          PREFER_NOSTOCK: ${{ needs.prepare.outputs.prefer-nostock }}
+          MAX_ROUNDS: ${{ vars.MAX_ROUNDS }}
+          FOLLOW_CHANNEL: "false"
+          API_TOKEN: ${{ secrets.API_TOKEN }}
+        run: |
+          cd "$RUNNER_DIR"
+          python3 -u main.py 2>&1 | while IFS= read -r line; do
+            if [[ "$line" =~ CDK[[:space:]]*[=:][[:space:]]*([A-Z0-9][A-Z0-9-]+) ]]; then
+              echo "::add-mask::${BASH_REMATCH[1]}"
+            fi
+            echo "$line"
+          done
+
+  summary:
+    needs: [prepare, worker]
+    runs-on: ubuntu-latest
+    if: always()
+    steps:
+      - name: 完成
+        run: |
+          echo "全部 CDK 挖矿任务执行完毕。"
+          echo "关联组/项目: ${{ needs.prepare.outputs.group-code }}"
+          echo "每个 Job 线程数: ${{ needs.prepare.outputs.thread-count }}"
+          echo "Job 数: ${{ needs.prepare.outputs.job-count }}"
+          echo "暂无库存重跑: ${{ needs.prepare.outputs.prefer-nostock }}"
